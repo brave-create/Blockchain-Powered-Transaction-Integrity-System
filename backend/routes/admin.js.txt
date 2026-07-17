@@ -1,0 +1,254 @@
+const express  = require('express');
+const router   = express.Router();
+const User     = require('../models/User');
+const Loan     = require('../models/LoanApplication');
+const protect  = require('../middleware/authMiddleware');
+const axios    = require('axios');
+
+// ── Admin Middleware ───────────────────────────────────────────────────────────
+const adminOnly = async (req, res, next) => {
+    try {
+        const user = await User.findById(req.user.id);
+        if (!user.isAdmin) {
+            return res.status(403).json({ message: '❌ Admin access required' });
+        }
+        next();
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+
+// ── GET ALL LOANS ─────────────────────────────────────────────────────────────
+// GET /api/admin/loans
+router.get('/loans', protect, adminOnly, async (req, res) => {
+    try {
+        const loans = await Loan.find().sort({ applied_at: -1 });
+        res.status(200).json(loans);
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+});
+
+// ── GET ALL USERS ─────────────────────────────────────────────────────────────
+// GET /api/admin/users
+router.get('/users', protect, adminOnly, async (req, res) => {
+    try {
+        const users = await User.find().select('-password');
+        res.status(200).json(users);
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+});
+
+// ── LIQUIDITY RISK ────────────────────────────────────────────────────────────
+// GET /api/admin/liquidity-risk
+router.get('/liquidity-risk', protect, adminOnly, async (req, res) => {
+    try {
+        const loans = await Loan.find();
+
+        const totalLoans     = loans.length;
+        const totalApproved  = loans.filter(l => l.approved).length;
+        const totalRejected  = loans.filter(l => !l.approved).length;
+        const totalAmount    = loans.reduce((sum, l) => sum + (l.loan_amount_requested || 0), 0);
+        const approvedAmount = loans.filter(l => l.approved)
+                                    .reduce((sum, l) => sum + (l.loan_amount_requested || 0), 0);
+        const defaultRate    = totalLoans > 0 ? (totalRejected / totalLoans) * 100 : 0;
+        const avgDTI         = loans.reduce((sum, l) => sum + (l.debt_to_income_ratio || 0), 0) / (totalLoans || 1);
+        const avgCredit      = loans.reduce((sum, l) => sum + (l.credit_score || 0), 0) / (totalLoans || 1);
+        const avgReputation  = loans.reduce((sum, l) => sum + (l.reputation_score || 0), 0) / (totalLoans || 1);
+
+        // Liquidity Risk Score (0-100)
+        let liquidityScore = 100;
+        if (defaultRate > 30)   liquidityScore -= 30;
+        else if (defaultRate > 20) liquidityScore -= 20;
+        else if (defaultRate > 10) liquidityScore -= 10;
+        if (avgDTI > 0.5)       liquidityScore -= 20;
+        else if (avgDTI > 0.4)  liquidityScore -= 10;
+        if (avgCredit < 600)    liquidityScore -= 20;
+        else if (avgCredit < 650) liquidityScore -= 10;
+        if (avgReputation < 50) liquidityScore -= 10;
+        liquidityScore = Math.max(0, Math.min(100, liquidityScore));
+
+        // Risk Level
+        const riskLevel = liquidityScore >= 70 ? 'Low' :
+                          liquidityScore >= 40 ? 'Medium' : 'High';
+
+        // Risk Factors
+        const riskFactors = [];
+        if (defaultRate > 20)  riskFactors.push(`High default rate of ${defaultRate.toFixed(1)}%`);
+        if (avgDTI > 0.4)      riskFactors.push(`High average DTI ratio of ${avgDTI.toFixed(2)}`);
+        if (avgCredit < 650)   riskFactors.push(`Low average credit score of ${avgCredit.toFixed(0)}`);
+        if (avgReputation < 50) riskFactors.push(`Low average reputation score of ${avgReputation.toFixed(0)}`);
+        if (riskFactors.length === 0) riskFactors.push('Portfolio is healthy — no major risk factors detected');
+
+        res.status(200).json({
+            totalLoans,
+            totalApproved,
+            totalRejected,
+            totalAmount:      Math.round(totalAmount),
+            approvedAmount:   Math.round(approvedAmount),
+            defaultRate:      parseFloat(defaultRate.toFixed(2)),
+            avgDTI:           parseFloat(avgDTI.toFixed(3)),
+            avgCreditScore:   parseFloat(avgCredit.toFixed(1)),
+            avgReputation:    parseFloat(avgReputation.toFixed(1)),
+            liquidityScore:   Math.round(liquidityScore),
+            riskLevel,
+            riskFactors
+        });
+
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+});
+
+// ── EXCHANGE RATE + VOLATILITY ────────────────────────────────────────────────
+// GET /api/admin/exchange-rates
+router.get('/exchange-rates', protect, adminOnly, async (req, res) => {
+    try {
+        // Free API — no key needed
+        const response = await axios.get(
+            'https://api.exchangerate-api.com/v4/latest/USD'
+        );
+
+        const rates = response.data.rates;
+
+        // Extract currencies relevant to our system
+        const relevantCurrencies = ['INR', 'GBP', 'EUR', 'SGD', 'AUD', 'CAD', 'AED'];
+        const extractedRates = {};
+        relevantCurrencies.forEach(currency => {
+            if (rates[currency]) {
+                extractedRates[currency] = rates[currency];
+            }
+        });
+
+        // Simple volatility flag based on known volatile pairs
+        const volatilityFlags = {
+            INR: { level: 'Medium', note: 'Moderate volatility — emerging market currency' },
+            GBP: { level: 'Medium', note: 'Moderate volatility — affected by UK economic data' },
+            EUR: { level: 'Low',    note: 'Relatively stable — major reserve currency' },
+            SGD: { level: 'Low',    note: 'Stable — managed float by MAS' },
+            AUD: { level: 'Medium', note: 'Commodity-linked — moderate volatility' },
+            CAD: { level: 'Medium', note: 'Oil-linked — moderate volatility' },
+            AED: { level: 'Low',    note: 'Pegged to USD — very stable' },
+        };
+
+        const ratesWithVolatility = {};
+        Object.entries(extractedRates).forEach(([currency, rate]) => {
+            ratesWithVolatility[currency] = {
+                rate:       parseFloat(rate.toFixed(4)),
+                volatility: volatilityFlags[currency]?.level || 'Unknown',
+                note:       volatilityFlags[currency]?.note  || '',
+            };
+        });
+
+        res.status(200).json({
+            base:      'USD',
+            timestamp: response.data.date,
+            rates:     ratesWithVolatility
+        });
+
+    } catch (error) {
+        // Fallback static rates if API fails
+        res.status(200).json({
+            base:      'USD',
+            timestamp: new Date().toISOString().split('T')[0],
+            note:      'Using fallback rates — live API unavailable',
+            rates: {
+                INR: { rate: 83.50,  volatility: 'Medium', note: 'Moderate volatility — emerging market currency' },
+                GBP: { rate: 0.79,   volatility: 'Medium', note: 'Moderate volatility — affected by UK economic data' },
+                EUR: { rate: 0.92,   volatility: 'Low',    note: 'Relatively stable — major reserve currency' },
+                SGD: { rate: 1.34,   volatility: 'Low',    note: 'Stable — managed float by MAS' },
+                AUD: { rate: 1.53,   volatility: 'Medium', note: 'Commodity-linked — moderate volatility' },
+                CAD: { rate: 1.36,   volatility: 'Medium', note: 'Oil-linked — moderate volatility' },
+                AED: { rate: 3.67,   volatility: 'Low',    note: 'Pegged to USD — very stable' },
+            }
+        });
+    }
+});
+
+// ── FINANCIAL RISK ANALYSIS ───────────────────────────────────────────────────
+// GET /api/admin/financial-risk
+router.get('/financial-risk', protect, adminOnly, async (req, res) => {
+    try {
+        const loans = await Loan.find();
+        const users = await User.find();
+
+        const totalLoans    = loans.length;
+        const defaultRate   = totalLoans > 0
+            ? (loans.filter(l => !l.approved).length / totalLoans) * 100 : 0;
+
+        // Credit Risk
+        const avgCredit     = loans.reduce((s, l) => s + (l.credit_score || 0), 0) / (totalLoans || 1);
+        const highRiskLoans = loans.filter(l => l.credit_score < 600).length;
+        const creditRisk    = avgCredit >= 700 ? 'Low' : avgCredit >= 600 ? 'Medium' : 'High';
+
+        // Market Risk
+        const avgInterest   = loans.reduce((s, l) => s + (l.interest_rate || 0), 0) / (totalLoans || 1);
+        const marketRisk    = avgInterest <= 8 ? 'Low' : avgInterest <= 12 ? 'Medium' : 'High';
+
+        // Operational Risk
+        const kycVerified   = users.filter(u => u.kyc_verified === 'Yes').length;
+        const kycRate       = users.length > 0 ? (kycVerified / users.length) * 100 : 0;
+        const operationalRisk = kycRate >= 80 ? 'Low' : kycRate >= 50 ? 'Medium' : 'High';
+
+        // Concentration Risk
+        const purposeCount  = {};
+        loans.forEach(l => {
+            purposeCount[l.loan_purpose] = (purposeCount[l.loan_purpose] || 0) + 1;
+        });
+        const maxConcentration = Math.max(...Object.values(purposeCount || [0]));
+        const concentrationPct = totalLoans > 0 ? (maxConcentration / totalLoans) * 100 : 0;
+        const concentrationRisk = concentrationPct <= 30 ? 'Low' :
+                                  concentrationPct <= 50 ? 'Medium' : 'High';
+
+        // Overall Risk Score
+        const riskMap   = { Low: 1, Medium: 2, High: 3 };
+        const avgRisk   = (riskMap[creditRisk] + riskMap[marketRisk] +
+                           riskMap[operationalRisk] + riskMap[concentrationRisk]) / 4;
+        const overallRisk = avgRisk <= 1.5 ? 'Low' : avgRisk <= 2.5 ? 'Medium' : 'High';
+
+        // Loan Purpose Breakdown
+        const purposeBreakdown = Object.entries(purposeCount).map(([purpose, count]) => ({
+            purpose,
+            count,
+            percentage: parseFloat(((count / totalLoans) * 100).toFixed(1))
+        })).sort((a, b) => b.count - a.count);
+
+        // Country Breakdown
+        const countryCount = {};
+        users.forEach(u => {
+            countryCount[u.country] = (countryCount[u.country] || 0) + 1;
+        });
+        const countryBreakdown = Object.entries(countryCount).map(([country, count]) => ({
+            country,
+            count,
+            percentage: parseFloat(((count / users.length) * 100).toFixed(1))
+        })).sort((a, b) => b.count - a.count);
+
+        res.status(200).json({
+            overview: {
+                totalLoans,
+                totalUsers:       users.length,
+                defaultRate:      parseFloat(defaultRate.toFixed(2)),
+                avgCreditScore:   parseFloat(avgCredit.toFixed(1)),
+                avgInterestRate:  parseFloat(avgInterest.toFixed(2)),
+                kycVerifiedRate:  parseFloat(kycRate.toFixed(1)),
+                highRiskLoans,
+            },
+            riskDimensions: {
+                creditRisk,
+                marketRisk,
+                operationalRisk,
+                concentrationRisk,
+                overallRisk,
+            },
+            purposeBreakdown,
+            countryBreakdown,
+        });
+
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+});
+
+module.exports = router;

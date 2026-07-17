@@ -1,0 +1,14 @@
+{
+  "include": [
+    "flask_api",
+    "ml",
+    "backend",
+    "blockchain"
+  ],
+  "extraPaths": [
+    "ml"
+  ],
+  "pythonVersion": "3.11",
+  "venvPath": ".",
+  "venv": "venv"
+}
